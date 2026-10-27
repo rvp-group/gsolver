@@ -259,8 +259,11 @@ int main(int argc, char* argv[]) {
   LOG_INFO("Interpolating at {} GT timestamps", gt_timestamps.size());
 
   // GP interpolation at GT timestamps
+  std::vector<FactorGraph*> graph_ptrs(num_robots);
+  for (int r = 0; r < num_robots; ++r)
+    graph_ptrs[r] = graphs[r].get();
   std::vector<GPInterpDistribution> interp =
-    GPInterpAtTimestamps(all_pose_nodes, gt_timestamps, params.qc_diag);
+    GPInterpAtTimestamps(all_pose_nodes, gt_timestamps, params.qc_diag, graph_ptrs);
 
   // Write TUM output
   std::ofstream output_file(output_path);

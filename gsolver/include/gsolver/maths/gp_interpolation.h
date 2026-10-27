@@ -1,8 +1,11 @@
 #pragma once
 
 #include <gsolver/graph/factor_graph.h>
+#include <gsolver/graph/types/factors/se3_posevel_gp.h>
 #include <gsolver/graph/types/variables/se3_posevel.h>
 #include <gsolver/maths/derivatives.h>
+
+#include <algorithm>
 
 namespace gsolver {
 
@@ -10,8 +13,39 @@ namespace gsolver {
     double timestamp;
     Eigen::Isometry3d pose;
     Eigen::Vector<double, 6> vel;
-    Eigen::Matrix3d covariance;
+    Eigen::Matrix<double, 6, 6> covariance; // pose covariance [translation; rotation]
   };
+
+  /**
+   * @brief Information of the variable-to-factor message that `from` sends to the GP prior linking it to `to`.
+   *
+   * The message excludes the GP prior itself, so it is the information that the rest of the graph carries on `from`.
+   * Falls back to the marginal information Sigma^-1 when no GP prior links the two variables.
+   */
+  static Eigen::Matrix<double, 12, 12> gpLinkMessageInfo(const std::vector<FactorGraph*>& factor_graphs,
+                                                         const std::shared_ptr<SE3PoseVel>& from,
+                                                         const std::shared_ptr<SE3PoseVel>& to) {
+    for (const auto& edge : from->edges_) {
+      const bool links_to = std::any_of(to->edges_.begin(), to->edges_.end(), [&](const auto& to_edge) {
+        return to_edge->factor_id_ == edge->factor_id_;
+      });
+      if (!links_to) {
+        continue;
+      }
+      const bool is_gp = std::any_of(factor_graphs.begin(), factor_graphs.end(), [&](FactorGraph* factor_graph) {
+        return std::dynamic_pointer_cast<SE3PoseVelGP>(factor_graph->getFactorNode(edge->factor_id_)) != nullptr;
+      });
+      if (!is_gp) {
+        continue;
+      }
+      // A variable connected only to the GP prior never sends a message: no information from the rest of the graph
+      if (from->edges_.size() < 2) {
+        return Eigen::Matrix<double, 12, 12>::Zero();
+      }
+      return edge->variable_to_factor_message_.Lambda_;
+    }
+    return from->Sigma_.inverse();
+  }
 
   Eigen::Matrix<double, 12, 12> PHI(double ti, double tj) {
     double dt                         = ti - tj;
@@ -36,21 +70,9 @@ namespace gsolver {
 
     std::vector<std::shared_ptr<VariableNodeBase>> pose_variable_nodes = factor_graph.getPoseVariableNodes();
 
-    // Get the last timestamp
-    std::shared_ptr<SE3PoseVel> last_variable_node = std::dynamic_pointer_cast<SE3PoseVel>(pose_variable_nodes.back());
-    const double T                                 = last_variable_node->timestamp_;
-
     // Create interpolation timestamps
     std::vector<double> interp_time;
     const int N = pose_variable_nodes.size();
-    // double dt   = std::dynamic_pointer_cast<SE3PoseVel>(pose_variable_nodes[1])->timestamp_ -
-    //             std::dynamic_pointer_cast<SE3PoseVel>(pose_variable_nodes[0])->timestamp_;
-    // double dt_interp = dt / hertz;
-    // double t_curr    = std::dynamic_pointer_cast<SE3PoseVel>(pose_variable_nodes[0])->timestamp_;
-    // while (t_curr <= T) {
-    //   interp_time.push_back(t_curr);
-    //   t_curr += dt_interp;
-    // }
 
     double t_curr = std::dynamic_pointer_cast<SE3PoseVel>(pose_variable_nodes[0])->timestamp_;
     for (size_t i = 0; i < N - 1; ++i) {
@@ -63,30 +85,16 @@ namespace gsolver {
       }
     }
 
-    // Output vectors using Octave names
-    std::vector<double> interp_x(interp_time.size());
-    std::vector<double> interp_y(interp_time.size());
-    std::vector<double> interp_z(interp_time.size());
-    std::vector<double> interp_roll(interp_time.size());
-    std::vector<double> interp_pitch(interp_time.size());
-    std::vector<double> interp_yaw(interp_time.size());
-    std::vector<double> interp_vx(interp_time.size());
-    std::vector<double> interp_vy(interp_time.size());
-    std::vector<double> interp_vz(interp_time.size());
-    std::vector<double> interp_omega_x(interp_time.size());
-    std::vector<double> interp_omega_y(interp_time.size());
-    std::vector<double> interp_omega_z(interp_time.size());
-    std::vector<double> sigma_x(interp_time.size());
-    std::vector<double> sigma_y(interp_time.size());
-    std::vector<double> sigma_z(interp_time.size());
-    std::vector<Eigen::Isometry3d> T_tau_hat_vector(interp_time.size());
-
     Eigen::Matrix<double, 6, 6> Q_c = Qc_diag.asDiagonal();
     for (int i = 0; i < Q_c.rows(); ++i) {
       if (Q_c(i, i) < 1e-4) {
         Q_c(i, i) += 1e-4;
       }
     }
+
+    // Information of the messages sent to the GP prior of the current interval, cached per interval
+    size_t link_idx                                  = N;
+    Eigen::Matrix<double, 24, 24> Pinv_1n2_wo_prior = Eigen::Matrix<double, 24, 24>::Zero();
 
     for (size_t i = 0; i < interp_time.size(); ++i) {
       double tau = interp_time[i];
@@ -106,7 +114,6 @@ namespace gsolver {
       Vector6d omega_tau_hat;
       Eigen::Matrix<double, 12, 12> P_tau_hat = Eigen::Matrix<double, 12, 12>::Zero();
 
-      double time_idx = std::dynamic_pointer_cast<SE3PoseVel>(pose_variable_nodes[idx])->timestamp_;
       if (tau < std::dynamic_pointer_cast<SE3PoseVel>(pose_variable_nodes[0])->timestamp_) {
         // Extrapolation before first pose
         const std::shared_ptr<SE3PoseVel> variable_idx = std::dynamic_pointer_cast<SE3PoseVel>(pose_variable_nodes[0]);
@@ -204,10 +211,14 @@ namespace gsolver {
           auto Q_tau_i_next = Q_i(Q_c, tau, t_i_next);
           auto Q2t_inv      = Q_tau_i_next.inverse();
 
-          // auto P_1n2 = H_inv.block<24, 24>(12 * idx, 12 * idx);
-          Eigen::Matrix<double, 24, 24> P_1n2 = Eigen::Matrix<double, 24, 24>::Zero();
-          P_1n2.block<12, 12>(0, 0)           = variable_i->Sigma_;
-          P_1n2.block<12, 12>(12, 12)         = variable_i_next->Sigma_;
+          // Barfoot (11.50) needs P_1n2^-1 - Pinv_comp: the joint information of the two knots minus the GP prior between
+          // them. In GBP the joint is the belief of that GP factor, Pinv_comp + diag(variable-to-factor messages), so the
+          // difference is exactly the two messages (they exclude the prior, avoiding double counting it).
+          if (link_idx != idx) {
+            Pinv_1n2_wo_prior.block<12, 12>(0, 0)   = gpLinkMessageInfo({&factor_graph}, variable_i, variable_i_next);
+            Pinv_1n2_wo_prior.block<12, 12>(12, 12) = gpLinkMessageInfo({&factor_graph}, variable_i_next, variable_i);
+            link_idx                                = idx;
+          }
 
           Eigen::Matrix<double, 24, 12> A;
           A << F_t1.transpose() * Qt1_inv * E_t1, E_2t.transpose() * Q2t_inv * F_2t;
@@ -216,26 +227,17 @@ namespace gsolver {
           B.block<12, 12>(0, 0)           = F_t1.transpose() * Qt1_inv * F_t1;
           B.block<12, 12>(12, 12)         = E_2t.transpose() * Q2t_inv * E_2t;
 
-          auto F_21    = DerivativeUtils::getJacKnot1(x_i, x_i_next, v_i, v_i_next, t_i_next - t_i);
-          auto E_21    = DerivativeUtils::getJacKnot2(x_i, x_i_next, v_i, v_i_next, t_i_next - t_i);
-          auto Q21_inv = Q_i_i_next.inverse();
-
-          Eigen::Matrix<double, 24, 24> Pinv_comp = Eigen::Matrix<double, 24, 24>::Zero();
-          Pinv_comp.block<12, 12>(0, 0)           = F_21.transpose() * Q21_inv * F_21;
-          Pinv_comp.block<12, 12>(12, 0)          = E_21.transpose() * Q21_inv * F_21;
-          Pinv_comp.block<12, 12>(0, 12)          = Pinv_comp.block<12, 12>(12, 0).transpose();
-          Pinv_comp.block<12, 12>(12, 12)         = E_21.transpose() * Q21_inv * E_21;
-
-          // Eigen::Matrix<double, 12, 12> P_t_inv = E_t1.transpose() * Qt1_inv * E_t1 + F_2t.transpose() * Q2t_inv * F_2t -
-          //                                         A.transpose() * ((P_1n2.inverse() + B - Pinv_comp).inverse()) * A;
           Eigen::Matrix<double, 12, 12> P_t_inv = E_t1.transpose() * Qt1_inv * E_t1 + F_2t.transpose() * Q2t_inv * F_2t -
-                                                  A.transpose() * ((P_1n2.inverse() + B).inverse()) * A;
+                                                  A.transpose() * ((Pinv_1n2_wo_prior + B).inverse()) * A;
 
           P_tau_hat = P_t_inv.inverse();
         }
       }
 
       GPInterpDistribution new_interp = GPInterpDistribution();
+
+      // timestamp
+      new_interp.timestamp = tau;
 
       // pose
       new_interp.pose = T_tau_hat;
@@ -244,7 +246,7 @@ namespace gsolver {
       new_interp.vel = omega_tau_hat;
 
       // covariance
-      new_interp.covariance = P_tau_hat.block<3, 3>(0, 0);
+      new_interp.covariance = P_tau_hat.block<6, 6>(0, 0);
 
       interp_results.push_back(new_interp);
     }
@@ -256,17 +258,19 @@ namespace gsolver {
    * @brief GP interpolation at specific query timestamps.
    *
    * Given a sorted list of SE3PoseVel knots and a set of query timestamps,
-   * returns the GP-interpolated pose (and 3x3 position covariance) at each query time.
+   * returns the GP-interpolated pose (and 6x6 pose covariance) at each query time.
    * Timestamps outside the knot range are handled via extrapolation.
    *
-   * @param pose_nodes Sorted SE3PoseVel nodes (ascending timestamp)
-   * @param query_times Query timestamps (arbitrary order; results follow this order)
-   * @param Qc_diag    Diagonal of the continuous-time power spectral density (6D)
+   * @param pose_nodes    Sorted SE3PoseVel nodes (ascending timestamp)
+   * @param query_times   Query timestamps (arbitrary order; results follow this order)
+   * @param Qc_diag       Diagonal of the continuous-time power spectral density (6D)
+   * @param factor_graphs Graphs containing the GP priors between the knots
    */
   static std::vector<GPInterpDistribution>
   GPInterpAtTimestamps(const std::vector<std::shared_ptr<SE3PoseVel>>& pose_nodes,
                        const std::vector<double>& query_times,
-                       const Eigen::Vector<double, 6>& Qc_diag) {
+                       const Eigen::Vector<double, 6>& Qc_diag,
+                       const std::vector<FactorGraph*>& factor_graphs) {
     std::vector<GPInterpDistribution> results;
     results.reserve(query_times.size());
 
@@ -279,6 +283,10 @@ namespace gsolver {
       if (Q_c(i, i) < 1e-4)
         Q_c(i, i) += 1e-4;
     }
+
+    // messages to the GP prior of the current interval
+    size_t link_idx                                  = N;
+    Eigen::Matrix<double, 24, 24> Pinv_1n2_wo_prior = Eigen::Matrix<double, 24, 24>::Zero();
 
     for (double tau : query_times) {
       size_t idx = 0;
@@ -371,9 +379,12 @@ namespace gsolver {
           auto Q_tau_i_next = Q_i(Q_c, tau, t_i_next);
           auto Q2t_inv      = Q_tau_i_next.inverse();
 
-          Eigen::Matrix<double, 24, 24> P_1n2 = Eigen::Matrix<double, 24, 24>::Zero();
-          P_1n2.block<12, 12>(0, 0)           = ni->Sigma_;
-          P_1n2.block<12, 12>(12, 12)         = ni1->Sigma_;
+          // Barfoot (11.50): P_1n2^-1 - Pinv_comp = variable-to-factor messages to the GP prior
+          if (link_idx != idx) {
+            Pinv_1n2_wo_prior.block<12, 12>(0, 0)   = gpLinkMessageInfo(factor_graphs, ni, ni1);
+            Pinv_1n2_wo_prior.block<12, 12>(12, 12) = gpLinkMessageInfo(factor_graphs, ni1, ni);
+            link_idx                                = idx;
+          }
 
           Eigen::Matrix<double, 24, 12> A;
           A << F_t1.transpose() * Qt1_inv * E_t1, E_2t.transpose() * Q2t_inv * F_2t;
@@ -384,7 +395,7 @@ namespace gsolver {
 
           Eigen::Matrix<double, 12, 12> P_t_inv =
             E_t1.transpose() * Qt1_inv * E_t1 + F_2t.transpose() * Q2t_inv * F_2t -
-            A.transpose() * (P_1n2.inverse() + B).inverse() * A;
+            A.transpose() * (Pinv_1n2_wo_prior + B).inverse() * A;
 
           P_tau = P_t_inv.inverse();
         }
@@ -394,7 +405,7 @@ namespace gsolver {
       dist.timestamp  = tau;
       dist.pose       = T_tau;
       dist.vel        = omega_tau;
-      dist.covariance = P_tau.block<3, 3>(0, 0);
+      dist.covariance = P_tau.block<6, 6>(0, 0);
       results.push_back(dist);
     }
 
